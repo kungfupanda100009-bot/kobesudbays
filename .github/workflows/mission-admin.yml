@@ -1,0 +1,49 @@
+name: Mission admin
+run-name: Mission admin · ${{ inputs.action }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to do
+        type: choice
+        options:
+          - Publish a mission
+          - Approve completion
+        required: true
+      title:
+        description: Mission name (for publishing)
+        type: string
+      details:
+        description: Mission instructions (optional)
+        type: string
+      reward:
+        description: Fake cash reward (for publishing)
+        type: number
+        default: 0
+      completion_code:
+        description: Completion code Kobe sent you (for approval)
+        type: string
+
+permissions: {}
+
+jobs:
+  update-board:
+    if: github.actor_id == '333117503' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Update the mission board
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MISSION_ACTION: ${{ inputs.action }}
+          MISSION_TITLE: ${{ inputs.title }}
+          MISSION_DETAILS: ${{ inputs.details }}
+          MISSION_REWARD: ${{ inputs.reward }}
+          MISSION_CODE: ${{ inputs.completion_code }}
+        run: python3 .github/scripts/manage_missions.py
