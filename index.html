@@ -66,6 +66,8 @@ h2{font-size:28px;font-weight:875;letter-spacing:-.045em;margin:0}
 .mission-title{font-size:16px;font-weight:820;overflow-wrap:anywhere;margin:0}
 .mission[data-done="true"] .mission-title{text-decoration:line-through;color:#c8b5ce}
 .mission-note{color:var(--muted);font-size:14px;margin:2px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.mission-status{color:#ffc48f;font-size:13px;margin:4px 0 0}
+.mission[data-pending="true"] .mission-check{border-color:#906347;color:#ffc48f}
 .reward{margin:0;color:var(--mint);font-weight:850;font-size:15px;white-space:nowrap}
 .mission[data-done="false"] .reward{color:#e7b3d9}
 .bottom-bar{display:none}
@@ -331,6 +333,16 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
  <label class="field" id="manual-share" hidden>Copy and send this<textarea id="manual-value" readonly rows="3"></textarea></label>
 </dialog>
 
+<dialog id="completion-request" aria-labelledby="completion-request-title">
+ <div class="dialog-header"><h2 id="completion-request-title">Request approval</h2><button class="icon-button" type="button" data-close aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+ <p>Send this to Ben. Once he approves it, your fake cash will appear on the board.</p>
+ <label class="field">Completion request<textarea id="completion-message" readonly rows="4"></textarea></label>
+ <div class="actions">
+  <button class="button secondary" id="copy-completion" type="button">Copy request</button>
+  <button class="button primary" id="share-completion" type="button" hidden>Share request</button>
+ </div>
+</dialog>
+
 <div class="complete-effect" id="complete-effect" aria-hidden="true" hidden>
  <div class="complete-card" id="complete-card">
   <strong>Mission Complete</strong><span id="complete-name"></span><b id="complete-cash"></b>
@@ -350,6 +362,8 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
   'use strict';
   const $ = id => document.getElementById(id);
   const ownerKey = 'kobes-bud-missions-v1';
+  const hostedKey = ownerKey + ':hosted';
+  const hostedDataUrl = 'https://raw.githubusercontent.com/kungfupanda100009-bot/kobesudbays/main/missions.json';
   const currency = new Intl.NumberFormat('en-AU', { maximumFractionDigits: 0 });
   const colors = { pink: '#ff8fd1', blue: '#392771', dark: '#21112f' };
   const limits = { title: 100, details: 350, reward: 999999, missions: 200, link: 12000 };
@@ -620,6 +634,15 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
   let owner = validPacket(read(ownerKey)) || { version: 1, kind: 'checklist', id: newId(), missions: [], wardrobe: wardrobeFrom() };
   let incoming = fromLink() || embedded;
   let ownerView = !incoming;
+  const hosted = !embedded && /^https?:$/.test(location.protocol);
+  let hostedData = validPacket(read(hostedKey));
+  const hostedBoard = { missions: hostedData?.missions ?? [], wardrobe: wardrobeFrom(read(hostedKey + ':wardrobe')) };
+  const savedPending = read(hostedKey + ':pending');
+  const pending = new Set(Array.isArray(savedPending) ? savedPending : []);
+  let loadingHosted = hosted && !hostedData;
+  let hostedUnavailable = false;
+  let refreshing = false;
+  let requestingId;
   let filter = 'all';
   let editingId = null;
   let toastTimer;
@@ -641,7 +664,9 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
   }
 
   if (incoming) incoming = openIncoming(incoming);
-  const currentBoard = () => ownerView ? owner : incoming;
+  const showingHosted = () => hosted && ownerView;
+  const editingLocal = () => ownerView && !hosted;
+  const currentBoard = () => showingHosted() ? hostedBoard : ownerView ? owner : incoming;
   const checklist = () => currentBoard().missions;
   const canCheck = () => ownerView || incoming.kind === 'checklist';
 
@@ -667,25 +692,69 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
   }
 
   function saveBoard(message, restore) {
-    const key = ownerView ? ownerKey : ownerKey + ':' + incoming.id;
-    const saved = write(key, currentBoard());
+    const saved = showingHosted() ? write(hostedKey + ':wardrobe', hostedBoard.wardrobe) :
+      write(ownerView ? ownerKey : ownerKey + ':' + incoming.id, currentBoard());
     render();
     announce(saved ? message : message + ' Storage is unavailable in this browser.', restore);
+  }
+
+  async function refreshHostedBoard() {
+    if (!hosted || refreshing || document.hidden) return;
+    refreshing = true;
+    let changed = loadingHosted;
+    try {
+      const response = await fetch(hostedDataUrl, { cache: 'no-store', signal: AbortSignal.timeout(12000) });
+      if (!response.ok) throw new Error('Could not load missions');
+      const board = validPacket(await response.json());
+      if (!board || board.kind !== 'checklist') throw new Error('Invalid mission board');
+
+      changed = JSON.stringify(hostedData) !== JSON.stringify(board);
+      const approved = board.missions.filter(mission => mission.done && pending.has(mission.id));
+      for (const mission of approved) pending.delete(mission.id);
+      if (approved.length) write(hostedKey + ':pending', [...pending]);
+      hostedData = board;
+      hostedBoard.missions = board.missions;
+      if (changed) write(hostedKey, board);
+      hostedUnavailable = false;
+      if (approved.length && showingHosted()) celebrate(approved[0]);
+    } catch {
+      changed ||= !hostedData && !hostedUnavailable;
+      hostedUnavailable = true;
+    } finally {
+      refreshing = false;
+      loadingHosted = false;
+      if (showingHosted() && changed) render();
+    }
+  }
+
+  function markPending(id) {
+    if (!hostedBoard.missions.some(mission => mission.id === id && !mission.done)) return;
+    pending.add(id);
+    write(hostedKey + ':pending', [...pending]);
+    render();
+    $('missions').querySelector('[data-check="' + id + '"]')?.focus({ preventScroll: true });
   }
 
   function card(mission) {
     const item = document.createElement('li');
     item.className = 'mission';
     item.dataset.done = mission.done;
+    const onHostedBoard = showingHosted();
+    const awaitingApproval = onHostedBoard && !mission.done && pending.has(mission.id);
+    item.dataset.pending = awaitingApproval;
 
     const check = document.createElement('button');
     check.type = 'button';
     check.className = 'mission-check';
-    check.setAttribute('aria-label', 'Complete ' + mission.title);
+    const checkLabel = onHostedBoard ?
+      (mission.done ? 'Approved: ' : awaitingApproval ? 'Resend approval request for ' : 'Request approval for ') :
+      'Complete ';
+    check.setAttribute('aria-label', checkLabel + mission.title);
     check.setAttribute('aria-pressed', String(mission.done));
-    check.disabled = !canCheck();
+    check.disabled = !canCheck() || (onHostedBoard && mission.done);
     check.dataset.check = mission.id;
     if (mission.done) check.append(icon('check'));
+    else if (awaitingApproval) check.textContent = '…';
 
     const content = document.createElement('div');
     content.className = 'mission-content';
@@ -699,6 +768,12 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
       details.textContent = mission.details;
       content.append(details);
     }
+    if (awaitingApproval) {
+      const status = document.createElement('p');
+      status.className = 'mission-status';
+      status.textContent = 'Awaiting approval';
+      content.append(status);
+    }
 
     const reward = document.createElement('p');
     reward.className = 'reward';
@@ -706,7 +781,7 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
     reward.setAttribute('aria-label', dollars(mission.reward) + ' fake cash reward');
     item.append(check, content, reward);
 
-    if (ownerView) {
+    if (editingLocal()) {
       const edit = document.createElement('button');
       edit.type = 'button';
       edit.className = 'icon-button';
@@ -729,27 +804,35 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
     setText('cash-earned', dollars(moneyEarned(missions)));
     drawCharacter($('character-stage'), currentBoard().wardrobe);
     if (!$('shop').hidden) renderShop(currentBoard());
-    setText('board-subtitle', ownerView ? 'Write the missions. Set the payout.' :
+    setText('board-subtitle', showingHosted() ? 'Complete missions and request approval to earn fake cash.' :
+      ownerView ? 'Write the missions. Set the payout.' :
       incoming.kind === 'progress' ? 'Checklist progress from your bud.' : 'Tick off missions to earn fake cash.');
     setText('share-label', ownerView ? 'Send to bud' : 'Send progress');
     $('share').disabled = missions.length === 0;
-    $('share').hidden = !ownerView && incoming.kind === 'progress';
+    $('share').hidden = showingHosted() || (!ownerView && incoming.kind === 'progress');
     $('own-board').hidden = ownerView;
-    $('open-file').hidden = !ownerView;
-    $('add-desktop').hidden = !ownerView;
-    $('bottom-bar').hidden = !ownerView || !$('shop').hidden;
-    $('apply-progress').hidden = ownerView || incoming.kind !== 'progress' ||
+    $('open-file').hidden = !editingLocal();
+    $('add-desktop').hidden = !editingLocal();
+    $('bottom-bar').hidden = !editingLocal() || !$('shop').hidden;
+    $('apply-progress').hidden = hosted || ownerView || incoming.kind !== 'progress' ||
       !owner.missions.some(mission => incoming.missions.some(received => received.id === mission.id));
     $('missions').replaceChildren(...visible.map(card));
     $('empty').hidden = visible.length > 0;
     const emptyTitle = filter === 'done' ? 'No completed missions' : filter === 'active' ? 'No active missions' : 'No missions yet';
     const emptyNote = filter !== 'all' ? 'Missions will show here when their status matches.' :
+      showingHosted() ? 'New missions will appear here when Ben posts them.' :
       ownerView ? 'Add your first mission and send it to your bud.' : 'This checklist is empty.';
+    if (showingHosted() && (loadingHosted || (!hostedData && hostedUnavailable))) {
+      setText('empty-title', loadingHosted ? 'Loading missions…' : 'Couldn’t load missions');
+      setText('empty-note', loadingHosted ? '' : 'Refresh the page to try again.');
+      return;
+    }
     setText('empty-title', emptyTitle);
     setText('empty-note', emptyNote);
   }
 
   function editMission(id = null) {
+    if (!editingLocal()) return;
     editingId = id;
     const mission = owner.missions.find(entry => entry.id === id);
     if (!mission && owner.missions.length >= limits.missions) {
@@ -769,6 +852,7 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
   $('mission-name').addEventListener('input', () => $('mission-name').setCustomValidity(''));
   $('mission-form').addEventListener('submit', event => {
     event.preventDefault();
+    if (!editingLocal()) return;
     const title = $('mission-name').value.trim();
     if (!title) {
       $('mission-name').setCustomValidity('Enter a mission name.');
@@ -815,6 +899,14 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
     if (!button || !canCheck()) return;
     const mission = checklist().find(entry => entry.id === button.dataset.check);
     if (!mission) return;
+    if (showingHosted()) {
+      if (mission.done) return;
+      requestingId = mission.id;
+      $('completion-message').value = `Can you approve my mission “${mission.title}”?\n\nCompletion code: ${mission.id}`;
+      $('share-completion').hidden = typeof navigator.share !== 'function';
+      $('completion-request').showModal();
+      return;
+    }
     if (mission.done && moneySpent(currentBoard()) && walletBalance(currentBoard()) < mission.reward) {
       announce('This reward has already been spent.');
       return;
@@ -824,6 +916,31 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
     if (mission.done) celebrate(mission);
     const updated = $('missions').querySelector('[data-check="' + mission.id + '"]');
     (updated || document.querySelector('[data-filter="' + filter + '"]'))?.focus({ preventScroll: true });
+  });
+
+  $('copy-completion').addEventListener('click', async () => {
+    const field = $('completion-message');
+    const id = requestingId;
+    try {
+      await navigator.clipboard.writeText(field.value);
+      $('completion-request').close();
+      markPending(id);
+      announce('Request copied. Send it to Ben.');
+    } catch {
+      field.focus();
+      field.select();
+    }
+  });
+
+  $('share-completion').addEventListener('click', async () => {
+    const id = requestingId;
+    try {
+      await navigator.share({ text: $('completion-message').value });
+      $('completion-request').close();
+      markPending(id);
+    } catch (error) {
+      if (error.name !== 'AbortError') $('copy-completion').focus();
+    }
   });
 
   $('open-file').addEventListener('click', () => $('import-file').click());
@@ -854,6 +971,7 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
   });
 
   $('apply-progress').addEventListener('click', () => {
+    if (hosted || ownerView || incoming.kind !== 'progress') return;
     const completed = new Map(incoming.missions.map(mission => [mission.id, mission.done]));
     owner.missions = owner.missions.map(mission =>
       completed.has(mission.id) ? { ...mission, done: completed.get(mission.id) } : mission
@@ -1119,6 +1237,11 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
 
   new ResizeObserver(drawSunset).observe($('sunset'));
   render();
+  if (hosted) {
+    refreshHostedBoard();
+    window.addEventListener('focus', refreshHostedBoard);
+    window.setInterval(refreshHostedBoard, 60000);
+  }
   if (location.hash.startsWith('#board=') && !incoming) announce('This checklist link could not be opened.');
 })();
 </script>
