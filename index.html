@@ -699,7 +699,7 @@ dialog p{font-size:14px;color:#cebad8;margin:0 0 14px}
   }
 
   async function refreshHostedBoard() {
-    if (!hosted || refreshing || document.hidden) return;
+    if (!hosted || refreshing) return;
     refreshing = true;
     let changed = loadingHosted;
     try {
